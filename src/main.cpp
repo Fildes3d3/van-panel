@@ -2023,7 +2023,11 @@ static void refresh_history()                   // caller holds the LVGL lock
     const HistPoint *lo = nullptr, *hi = nullptr;
     for (int i = 0; i < n; i++) {
         const HistPoint &q = g_hist_tmp[i];
-        int b = (int)((time_t)q.t - from) / (int)bucket_s;
+        // A point taken this very second has t == now, i.e. one bucket past the last; it belongs in the last one.
+        // (Skipping it left lo/hi NULL when it was the only point - a NULL read and a boot loop on van power after
+        // the EcoFlow days, 2026-10-27: every boot added a point and crashed here.)
+        int b = (int)(((time_t)q.t - from) / (time_t)bucket_s);
+        if (b == n_buckets) b = n_buckets - 1;
         if (b < 0 || b >= n_buckets) continue;
         sum[b] += q.cv;
         cnt[b]++;
@@ -2048,6 +2052,11 @@ static void refresh_history()                   // caller holds the LVGL lock
         b = e;
     }
     lv_chart_refresh(hist_chart);
+    if (!lo || !hi) {                            // nothing landed in the window after all: show it as empty
+        lv_obj_clear_flag(lbl_hist_empty, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(lbl_hist_sum, "");
+        return;
+    }
 
     const HistPoint &last = g_hist_tmp[n - 1];
     char tl[24], th[24], line[128];
@@ -2920,6 +2929,7 @@ static void web_api()
         int32_t sum = 0, cnt = 0;
         for (int i = 0; i < n; i++) {
             int bk = (int)(((time_t)g_hist_tmp[i].t - from) / 900);
+            if (bk == 96) bk = 95;                // taken this second: last bucket (see refresh_history)
             if (bk == k) {
                 sum += g_hist_tmp[i].cv;
                 cnt++;
