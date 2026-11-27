@@ -8,7 +8,7 @@
  * On a sudden power loss the lines of the last minute at most are lost; the next boot line records the power-on.
  *
  * Read on demand over USB: type "log" in a serial terminal (115200 baud). "help" lists the other commands.
- * Two files of up to 1 MB each (current + previous), so the oldest records are dropped first.
+ * Two files of up to 1.5 MB each (current + previous), so the oldest records are dropped first.
  */
 
 #include <Arduino.h>

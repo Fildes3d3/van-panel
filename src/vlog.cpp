@@ -9,7 +9,7 @@
 static constexpr const char *PART_LABEL     = "spiffs";        // the partition table's unused data partition
 static constexpr const char *FILE_CUR       = "/log.txt";
 static constexpr const char *FILE_OLD       = "/log.1.txt";
-static constexpr size_t      MAX_FILE_BYTES = 1024 * 1024;     // rotate at 1 MB: at most ~2 MB on flash
+static constexpr size_t      MAX_FILE_BYTES = 1500 * 1024;     // rotate at 1.5 MB: at most ~3 MB of the 3.4 MB on flash
 static constexpr size_t      PENDING_BYTES  = 32 * 1024;       // RAM buffer between flushes (~400 lines)
 static constexpr size_t      FLUSH_AT_BYTES = 24 * 1024;       // flush early if this full (unless busy)
 static constexpr uint32_t    FLUSH_DARK_MS  = 60UL * 1000;     // screen dark: write every minute

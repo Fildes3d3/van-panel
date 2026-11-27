@@ -149,6 +149,11 @@ static constexpr float SUPPLY_R_TOP_K = 46.8f;
 static constexpr float SUPPLY_R_BOT_K = 4.71f;
 static constexpr float SUPPLY_CAL     = 1.000f;   // set from a meter comparison at VIN
 static constexpr float SUPPLY_MIN_V   = 5.0f;     // below this there is no van feed (USB / power bank)
+// Above this it is not a battery. Seen 2026-11-07: 18.2-18.3 V for ~40 min with the engine running, A0 and A1 identical
+// to the last bit (real or artefact: not measured yet). Treated as "no reading" and logged, so it stays out of the
+// history, the charging state and the tank correction.
+static constexpr float SUPPLY_MAX_V   = 16.0f;
+static constexpr int   SUPPLY_BAD_READS = 3;      // consecutive readings above it before they count (once a second)
 static inline float supply_from_a2(float a2_volts)
 {
     return a2_volts * (SUPPLY_R_TOP_K + SUPPLY_R_BOT_K) / SUPPLY_R_BOT_K * SUPPLY_CAL;
@@ -182,6 +187,10 @@ static constexpr uint32_t BOOT_IGNORE_MS       = 3000;    // power-up transient:
                                                           // with nothing pressed, ~717 mV, right after boot)
 static constexpr int      IDLE_CONFIRM_SAMPLES = 3;       // quiet readings required before a new press may start
 static constexpr float    PLAUSIBLE_MAX_V      = 16.5f;   // above the dial's top (16 V) nothing real can be shown
+// An open A0 makes 0.1-0.5 s "presses" of 5-7 mV or clipped at 256 mV (2026-11-07/08: ~590 of 630, ~2 h of backlight).
+// Only a held, sensible reading wakes the screen or counts as activity. Smallest real reading seen: ~12 mV.
+static constexpr uint32_t WAKE_AFTER_MS        = 500;
+static constexpr float    WAKE_MIN_MV          = 9.0f;
 // Toptron output is POSITIVE (SIG+ on A0). Negative values are pickup on loose/floating leads (seen on the bench
 // with Wi-Fi active: 63 phantom presses of -5...-184 mV) and are never treated as a press.
 static constexpr int      RELEASE_SAMPLES      = 3;       // consecutive samples below threshold = released
@@ -435,6 +444,7 @@ struct Press {
     float    supply_v    = NAN;    // supply measured during the press (NAN = no van feed)
     uint32_t supply_ms   = 0;      // millis() of the last supply read during the press
     bool     shown       = false;  // a value has been published for this press
+    bool     woke        = false;  // this press passed the wake test (see WAKE_AFTER_MS)
     uint32_t live_ms     = 0;      // millis() of the last live update
 };
 static constexpr uint32_t AT_MS[4] = {200, 500, 1000, 2000};
@@ -455,6 +465,11 @@ static int      g_idle_ok    = 0;                 // consecutive quiet readings 
 static float    g_idle_mv    = NAN;               // latest idle A0-A1 at the signal PGA (offset with nothing held)
 static float    g_supply_v   = NAN;               // smoothed supply (board VIN), NAN = no van feed
 static float    g_supply_raw = NAN;               // last single reading, for the diagnostics page
+static bool     g_supply_bad = false;             // readings above SUPPLY_MAX_V, ignored
+static float    g_supply_lo  = NAN;               // lowest / highest single reading since the last SAMPLE line
+static float    g_supply_hi  = NAN;
+static float    g_idle_peak  = 0.0f;              // largest |A0-A1| at rest since the last SAMPLE line, mV
+static uint32_t g_idle_spikes = 0;                // rest readings above the press threshold since the last SAMPLE line
 static uint32_t g_stuck      = 0;                 // "presses" ended by MAX_PRESS_MS
 static bool     g_wire_loose = false;             // open-input detector state (see WIRE_LOOSE_MV)
 static uint32_t g_wire_events = 0;
@@ -1374,13 +1389,10 @@ static void press_start(float mv)
     g_press.supply_v    = g_supply_v;             // until the first read during the press
     g_press.supply_ms   = 0;
     g_press.shown       = false;
+    g_press.woke        = false;
     for (float &v : g_press.at_mv) v = NAN;
     g_recent_count = 0;
     g_recent_head  = 0;
-    screen_on("Toptron press");
-    lvgl_port_lock(-1);
-    lv_disp_trig_activity(nullptr);              // a press counts as activity for the timeout
-    lvgl_port_unlock();
     Serial.printf("\n[press] #%lu START  first %.3f mV\n", (unsigned long)g_press.n, mv);
     set_state_text("Reading...");
 }
@@ -1388,6 +1400,13 @@ static void press_start(float mv)
 static void press_sample(float mv)
 {
     uint32_t t = millis() - g_press.start_ms;
+    if (!g_press.woke && t >= WAKE_AFTER_MS && mv >= WAKE_MIN_MV && VOLT_OFFSET + VOLT_PER_MV * mv <= PLAUSIBLE_MAX_V) {
+        g_press.woke = true;
+        screen_on("Toptron press");
+        lvgl_port_lock(-1);
+        lv_disp_trig_activity(nullptr);          // a press counts as activity for the timeout
+        lvgl_port_unlock();
+    }
     g_press.samples++;
     g_press.last_mv = mv;
     g_recent[g_recent_head] = mv;
@@ -1405,7 +1424,7 @@ static void press_sample(float mv)
         float a2;
         if (ads_read_volts(MUX_AIN2, PGA_2V048, &a2)) {
             float sv = supply_from_a2(a2);
-            if (sv < SUPPLY_MIN_V)         g_press.supply_v = NAN;
+            if (sv < SUPPLY_MIN_V || sv > SUPPLY_MAX_V) g_press.supply_v = NAN;
             else if (isnan(g_press.supply_v)) g_press.supply_v = sv;
             else                           g_press.supply_v += 0.5f * (sv - g_press.supply_v);
         }
@@ -1427,8 +1446,8 @@ static void press_end()
     uint32_t dur = millis() - g_press.start_ms;
     // value ~0.2 s before release (the release edge itself is excluded); short presses: the last sample
     float end_mv = g_recent_count > END_BACK_SAMPLES ? g_recent[g_recent_head] : g_press.last_mv;
-    if (dur >= MIN_PRESS_MS) {
-        show_value(end_mv);                       // the settled value stays on screen
+    if (dur >= MIN_PRESS_MS && !g_screen_off) {
+        show_value(end_mv);                       // the settled value stays on screen (still dark: it never woke it)
     } else {
         Serial.printf("[press] #%lu ignored: %lu ms < %lu ms\n", (unsigned long)g_press.n, (unsigned long)dur,
                       (unsigned long)MIN_PRESS_MS);
@@ -1447,9 +1466,9 @@ static void press_end()
         float shown = end_mv;
         float volts = VOLT_OFFSET + VOLT_PER_MV * shown;
         float pct   = tank_frac(tank_mv(shown)) * 100.0f;   // "<=50" is logged as 50; charger-corrected
-        vlog("PRESS #%lu %.1fs first %.2f @0.5s %s end %.2f peak %.2f mV -> %.2f V / tank %.0f %%, supply %.2f V",
+        vlog("PRESS #%lu %.1fs first %.2f @0.5s %s end %.2f peak %.2f mV -> %.2f V / tank %.0f %%, supply %.2f V%s",
              (unsigned long)g_press.n, dur / 1000.0f, g_press.first_mv, a[1], end_mv, g_press.peak_mv, volts, pct,
-             g_press.supply_v);
+             g_press.supply_v, g_press.woke ? "" : ", did not wake");
         vlog_flush();                             // a reading is worth keeping even if the power is cut next
     }
 
@@ -1489,7 +1508,8 @@ static void run_diagnostics()
         snprintf(webaddr, sizeof(webaddr), "http://globebus.local  or  http://%s", WiFi.localIP().toString().c_str());
     else
         snprintf(webaddr, sizeof(webaddr), "needs Wi-Fi");
-    if (isnan(g_supply_v)) snprintf(sup, sizeof(sup), "-- (no van feed)");
+    if (g_supply_bad)      snprintf(sup, sizeof(sup), "ignored, reads %.2f V", g_supply_raw);
+    else if (isnan(g_supply_v)) snprintf(sup, sizeof(sup), "-- (no van feed)");
     else                   snprintf(sup, sizeof(sup), "%.2f V (now %.2f V)", g_supply_v, g_supply_raw);
     if (isnan(g_idle_mv)) snprintf(sd, sizeof(sd), "--");
     else                  snprintf(sd, sizeof(sd), "%.3f", g_idle_mv);
@@ -3025,10 +3045,14 @@ static void log_sample()
     // chip temperature: not the cabin's, but it follows it - to see whether the open-A0 fault (2026-10) comes and
     // goes with warming and cooling (a cracked joint) rather than with use
     vlog("SAMPLE supply %.2f V, chip %.1f C, gnd A0 %.1f A1 %.1f mV, idle A0-A1 %.3f mV, i2c errors %lu, stuck %lu, "
-         "heap %lu/%lu B, wifi %s %d dBm, screen %s",
+         "heap %lu/%lu B, wifi %s %d dBm, screen %s, vmin %.2f vmax %.2f, idle peak %.2f mV, spikes %lu",
          g_supply_v, temperatureRead(), a0 * 1000.0f, a1 * 1000.0f, g_idle_mv, (unsigned long)g_read_errors, (unsigned long)g_stuck,
          (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned long)ESP.getFreeHeap(),
-         g_ns.connected ? "on" : "off", g_ns.connected ? g_ns.rssi : 0, g_screen_off ? "dark" : "on");
+         g_ns.connected ? "on" : "off", g_ns.connected ? g_ns.rssi : 0, g_screen_off ? "dark" : "on",
+         g_supply_lo, g_supply_hi, g_idle_peak, (unsigned long)g_idle_spikes);
+    g_supply_lo = g_supply_hi = NAN;
+    g_idle_peak = 0.0f;
+    g_idle_spikes = 0;
 }
 
 // Once a second at rest. One conversion per call, smoothed, since the divider has no capacitor.
@@ -3038,6 +3062,33 @@ static void supply_update()
     if (!ads_read_volts(MUX_AIN2, PGA_2V048, &v)) return;
     float s = supply_from_a2(v);
     g_supply_raw = s;
+    if (isnan(g_supply_lo) || s < g_supply_lo) g_supply_lo = s;
+    if (isnan(g_supply_hi) || s > g_supply_hi) g_supply_hi = s;
+    static int      bad_reads = 0;
+    static uint32_t bad_ms    = 0;
+    static float    bad_max   = 0.0f;
+    if (s > SUPPLY_MAX_V) {
+        if (s > bad_max) bad_max = s;
+        if (++bad_reads < SUPPLY_BAD_READS || g_supply_bad) {
+            if (g_supply_bad) g_supply_v = NAN;
+            return;                               // a single spike: keep the last good value
+        }
+        g_supply_bad = true;
+        bad_ms = millis();
+        g_supply_v = NAN;
+        float a0 = NAN, a1 = NAN;
+        ads_read_volts(MUX_AIN0, PGA_4V096, &a0);
+        ads_read_volts(MUX_AIN1, PGA_4V096, &a1);
+        vlog("SUPPLY reads %.2f V, ignored (A0 %.1f A1 %.1f mV vs board GND, screen %s)", s, a0 * 1000.0f, a1 * 1000.0f,
+             g_screen_off ? "dark" : "on");
+        return;
+    }
+    bad_reads = 0;
+    if (g_supply_bad) {
+        g_supply_bad = false;
+        vlog("SUPPLY back to %.2f V after %lu s (highest %.2f V)", s, (unsigned long)((millis() - bad_ms) / 1000), bad_max);
+    }
+    bad_max = 0.0f;
     if (s < SUPPLY_MIN_V) {
         g_supply_v = NAN;
         return;
@@ -3199,7 +3250,8 @@ void loop()
     vlog_poll(g_screen_off, false);
     {
         static uint32_t last_sample_ms = 0;
-        if (millis() - last_sample_ms >= 60000UL || !last_sample_ms) {
+        // every 2 min: vmin/vmax and the idle peak cover the gap, and a week of log fits on the flash
+        if (millis() - last_sample_ms >= 120000UL || !last_sample_ms) {
             last_sample_ms = millis();
             if (last_sample_ms > BOOT_IGNORE_MS) log_sample();
             else last_sample_ms = 0;
@@ -3207,20 +3259,28 @@ void loop()
         static uint32_t last_live_ms = 0;            // Duo idle: live leisure battery every 2 s
         if (millis() - last_live_ms >= 2000) {
             last_live_ms = millis();
-            static uint32_t low_since = 0;           // low-battery banner: red band for 2 min, clears in green
+            // low-battery banner: red band for 2 min; clears after 10 min at or above the yellow band's top. A
+            // shorter wait flipped it 36 times in 5 days: the lit screen's offset alone moves the value by 0.25 V.
+            static uint32_t low_since = 0, high_since = 0;
             float lv = live_battery_v();
             const float v25 = BAT_EMPTY_V + 0.25f * (BAT_FULL_V - BAT_EMPTY_V);
             const float v50 = BAT_EMPTY_V + 0.50f * (BAT_FULL_V - BAT_EMPTY_V);
             bool was_low = g_low_bat;
             if (isnan(lv)) {
-                low_since = 0;
+                low_since = high_since = 0;
                 g_low_bat = false;
             } else if (lv < v25) {
+                high_since = 0;
                 if (!low_since) low_since = millis();
                 if (millis() - low_since >= 120000UL) g_low_bat = true;
             } else {
                 low_since = 0;
-                if (lv >= v50) g_low_bat = false;
+                if (lv < v50) {
+                    high_since = 0;
+                } else {
+                    if (!high_since) high_since = millis();
+                    if (millis() - high_since >= 600000UL) g_low_bat = false;
+                }
             }
             lvgl_port_lock(-1);
             if (g_low_bat) {
@@ -3299,7 +3359,13 @@ void loop()
     if (now - last_poll_ms >= IDLE_POLL_MS) {
         last_poll_ms = now;
         float v;
-        if (!ads_read_volts(MUX_DIFF_01, PGA_SIGNAL, &v)) {
+        bool idle_read = ads_read_volts(MUX_DIFF_01, PGA_SIGNAL, &v);
+        if (idle_read && now >= BOOT_IGNORE_MS) {
+            // contact quality between the logged events: a press needs 3 samples in a row, a glitch does not
+            if (fabsf(v) * 1000.0f > g_idle_peak) g_idle_peak = fabsf(v) * 1000.0f;
+            if (fabsf(v) * 1000.0f >= PRESS_THRESHOLD_MV) g_idle_spikes++;
+        }
+        if (!idle_read) {
             // keep the idle counter as it is; a failed read says nothing about the input
         } else if (v * 1000.0f < PRESS_THRESHOLD_MV) {
             g_idle_mv = v * 1000.0f;
