@@ -154,6 +154,8 @@ static constexpr float SUPPLY_MIN_V   = 5.0f;     // below this there is no van 
 // history, the charging state and the tank correction.
 static constexpr float SUPPLY_MAX_V   = 16.0f;
 static constexpr int   SUPPLY_BAD_READS = 3;      // consecutive readings above it before they count (once a second)
+// Once ignored, readings count again only below this: on 2026-11-20 15.7-16.0 V slipped through in the middle of an event.
+static constexpr float SUPPLY_RESUME_V = 15.0f;
 static inline float supply_from_a2(float a2_volts)
 {
     return a2_volts * (SUPPLY_R_TOP_K + SUPPLY_R_BOT_K) / SUPPLY_R_BOT_K * SUPPLY_CAL;
@@ -3067,7 +3069,7 @@ static void supply_update()
     static int      bad_reads = 0;
     static uint32_t bad_ms    = 0;
     static float    bad_max   = 0.0f;
-    if (s > SUPPLY_MAX_V) {
+    if (s > SUPPLY_MAX_V || (g_supply_bad && s >= SUPPLY_RESUME_V)) {
         if (s > bad_max) bad_max = s;
         if (++bad_reads < SUPPLY_BAD_READS || g_supply_bad) {
             if (g_supply_bad) g_supply_v = NAN;
@@ -3089,10 +3091,14 @@ static void supply_update()
         vlog("SUPPLY back to %.2f V after %lu s (highest %.2f V)", s, (unsigned long)((millis() - bad_ms) / 1000), bad_max);
     }
     bad_max = 0.0f;
+    // No van feed (USB, power bank) takes three readings too: single 0 V reads on a disturbed bus (2026-11-18, 11-21)
+    // blanked the live battery and switched the low-battery banner off and on again.
+    static int low_reads = 0;
     if (s < SUPPLY_MIN_V) {
-        g_supply_v = NAN;
+        if (++low_reads >= SUPPLY_BAD_READS) g_supply_v = NAN;
         return;
     }
+    low_reads = 0;
     g_supply_v = isnan(g_supply_v) ? s : g_supply_v + 0.3f * (s - g_supply_v);
 }
 
